@@ -75,7 +75,8 @@ WS_MAINTENANCE = "Maintenance"
 WS_FINAL_DB = "Final_Database"   # legacy, pre-calculated history for the dashboard
 
 # Location column that stores each machine's fixed monthly rent (dashboard only).
-LOC_RENT_COST = "Rent_Cost"
+# The live sheet names it "Monthly_Rent" (col H); older names kept as fallbacks.
+LOC_RENT_COST = "Monthly_Rent"
 
 # Location master-data column headers (row 1 of the Location sheet).
 LOC_MACHINE_ID = "Machine_ID"
@@ -1362,7 +1363,7 @@ def _location_rent_df(df_loc: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=["Machine_ID", "Rent_Cost"])
     return pd.DataFrame({
         "Machine_ID": _series_str(df_loc, LOC_MACHINE_ID),
-        "Rent_Cost": _series_num(df_loc, LOC_RENT_COST, "Rent"),
+        "Rent_Cost": _series_num(df_loc, LOC_RENT_COST, "Rent_Cost", "Rent"),
     }).drop_duplicates("Machine_ID")
 
 
