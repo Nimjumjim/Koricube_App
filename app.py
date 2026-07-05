@@ -942,19 +942,22 @@ def render_sales_log(location_df: pd.DataFrame) -> None:
                                      step=1.0, format="%.2f", placeholder="0.00",
                                      key="sl_cash_b")
         else:
-            # Single transfer machine.
+            # Single transfer machine — Web_Total is OPTIONAL: Net_Actual and the
+            # fee come from Raw_Email; Web only fills the reference
+            # Expected_Transfer + the cash-vs-web cue when supplied.
             m1, m2 = st.columns(2)
             web_total = m1.number_input(
-                "Web Total · ยอดเว็บ (฿)",
+                "Web Total · ยอดเว็บ (฿) — ไม่บังคับ",
                 value=None, min_value=0.0, step=1.0, format="%.2f",
-                placeholder="0.00", key="sl_web",
+                placeholder="ไม่บังคับ", key="sl_web",
             )
             cash_collected = m2.number_input(
                 "Cash Collected · เงินสดที่เก็บได้ (฿)",
                 value=None, min_value=0.0, step=1.0, format="%.2f",
                 placeholder="0.00", key="sl_cash",
             )
-            render_reconciliation_cue(web_total, cash_collected)
+            if web_total is not None:  # only show the cue when Web is provided
+                render_reconciliation_cue(web_total, cash_collected)
 
         remark = st.text_area(
             "Remark · หมายเหตุ", placeholder="Optional notes…", key="sl_remark"
@@ -1096,8 +1099,12 @@ def build_single_sales_row(
         status = RECON_STATUS_CASH
     else:
         x_val, y_val = bank  # guaranteed present (submit was enabled)
-        web_value = _to_float(web_total)
-        expected = round(_to_float(web_total) - _to_float(cash_collected), 2)
+        # Web_Total is optional: when omitted, Web_Total + Expected_Transfer stay
+        # blank (Net_Actual/fee still come from Raw_Email).
+        web_provided = web_total is not None
+        web_value = _to_float(web_total) if web_provided else ""
+        expected = (round(_to_float(web_total) - _to_float(cash_collected), 2)
+                    if web_provided else "")
         shared_fee = round(_to_float(y_val), 2)   # M  Shared_Bank_Fee = Y
         net_actual = round(_to_float(x_val), 2)   # N  Net_Actual = X
         diff_adj = 0                              # P  Diff_Adjustment = 0
