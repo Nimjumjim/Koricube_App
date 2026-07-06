@@ -78,6 +78,10 @@ WS_FINAL_DB = "Final_Database"   # legacy, pre-calculated history for the dashbo
 # The live sheet names it "Monthly_Rent" (col H); older names kept as fallbacks.
 LOC_RENT_COST = "Monthly_Rent"
 
+# Optional Location column for each machine's purchase price (payback table).
+# If present it overrides the code defaults; add it to the sheet to control prices.
+LOC_MACHINE_PRICE = "Machine_Price"
+
 # Location master-data column headers (row 1 of the Location sheet).
 LOC_MACHINE_ID = "Machine_ID"
 LOC_BRANCH = "Current_Branch"
@@ -1875,6 +1879,45 @@ def _paid_css(remaining: float) -> str:
     return "color: #16a34a; font-weight: 600" if remaining <= 0 else ""
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def _load_machine_prices() -> dict:
+    """
+    Machine_ID -> purchase price. The sheet's Machine_Price column wins; where it
+    is blank/0 we fall back to the code defaults (water/ice + ID overrides).
+    Read via _fetch_records_df (no expected_headers) so a missing column is safe.
+    """
+    df = _fetch_records_df(WS_LOCATION)
+    if df.empty:
+        return {}
+    prices: dict = {}
+    for mid, mtype, sheet in zip(_series_str(df, LOC_MACHINE_ID),
+                                 _series_str(df, LOC_MACHINE_TYPE),
+                                 _series_num(df, LOC_MACHINE_PRICE, "Price", "ราคาตู้")):
+        mid = mid.strip()
+        if not mid:
+            continue
+        prices[mid] = float(sheet) if sheet and sheet > 0 else _machine_price(mid, mtype)
+    return prices
+
+
+def _pct_bar(pct: float) -> str:
+    """Excel-style data bar in a cell: fills toward 100%; red when negative."""
+    if pct < 0:
+        color, fill = "#dc2626", min(abs(pct), 100.0)   # red — cumulative loss
+    elif pct >= 100:
+        color, fill = "#16a34a", 100.0                  # green — paid off
+    else:
+        color, fill = "#0EA5E9", pct                    # ice blue — in progress
+    return (
+        '<div style="position:relative;display:inline-block;width:120px;height:18px;'
+        'background:#eef1f6;border-radius:5px;overflow:hidden;vertical-align:middle;">'
+        f'<div style="width:{fill:.1f}%;height:100%;background:{color};"></div>'
+        '<span style="position:absolute;inset:0;display:flex;align-items:center;'
+        'justify-content:center;font-size:.75rem;font-weight:600;color:#0F172A;">'
+        f'{pct:,.1f}%</span></div>'
+    )
+
+
 def _dashboard_payback_table(df_master: pd.DataFrame, location_df: pd.DataFrame) -> None:
     """Per-machine all-time cumulative net profit vs. its purchase price."""
     if location_df is None or location_df.empty:
@@ -1882,13 +1925,14 @@ def _dashboard_payback_table(df_master: pd.DataFrame, location_df: pd.DataFrame)
         return
     profit = (df_master.groupby("Machine_ID")["Net_Profit"].sum()
               if not df_master.empty else pd.Series(dtype=float))
+    price_map = _load_machine_prices()
 
     rows = []
     for _, m in location_df.iterrows():
         mid = str(m[LOC_MACHINE_ID]).strip()
         if not mid:
             continue
-        price = _machine_price(mid, m[LOC_MACHINE_TYPE])
+        price = price_map.get(mid, _machine_price(mid, m[LOC_MACHINE_TYPE]))
         cum = round(float(profit.get(mid, 0.0)), 2)
         rows.append({
             "ID": mid,
@@ -1907,12 +1951,12 @@ def _dashboard_payback_table(df_master: pd.DataFrame, location_df: pd.DataFrame)
 
     styler = (table.style
               .format({"ราคาตู้": _comma, "กำไรสะสม": _comma, "คงเหลือ": _comma,
-                       "ผ่อนแล้ว %": lambda v: f"{v:,.1f}%"})
+                       "ผ่อนแล้ว %": _pct_bar})
               .apply(lambda s: [_profit_css(v) for v in s], subset=["กำไรสะสม"])
               .apply(lambda s: [_paid_css(v) for v in s], subset=["คงเหลือ"]))
     _render_styled_table(styler)
-    st.caption("กำไรสะสมทุกเดือน (ทุกตู้ · ไม่ขึ้นกับตัวกรองด้านบน) − ราคาตู้ = คงเหลือ · "
-               "คงเหลือ ≤ 0 (เขียว) = ผ่อนหมดแล้ว")
+    st.caption("ราคาตู้ดึงจาก Location (คอลัมน์ Machine_Price ถ้ามี) · กำไรสะสมทุกเดือน "
+               "(ทุกตู้ ไม่ขึ้นกับตัวกรอง) − ราคาตู้ = คงเหลือ · หลอด % เต็ม=ผ่อนหมด, แดง=ขาดทุน")
 
 
 def render_dashboard(location_df: pd.DataFrame) -> None:
@@ -2029,6 +2073,7 @@ def main() -> None:
             fetch_raw_email_data.clear()        # bank-transfer lookups
             load_and_prep_dashboard_data.clear()  # dashboard master data
             load_pending_transfers.clear()        # pending-transfers tab
+            _load_machine_prices.clear()          # machine prices (payback)
             st.rerun()
 
         st.markdown("---")
