@@ -1842,7 +1842,80 @@ def _dashboard_branch_chart(view: pd.DataFrame) -> None:
     st.altair_chart(chart, use_container_width=True)
 
 
-def render_dashboard() -> None:
+# --- Machine payback (cumulative net profit vs. purchase price) ------------
+MACHINE_PRICE_WATER = 35000.0     # ตู้น้ำ
+MACHINE_PRICE_ICE = 160000.0      # ตู้น้ำแข็ง
+MACHINE_PRICE_OVERRIDES = {"3": 240000.0}  # per-Machine_ID exceptions
+
+
+def _machine_price(machine_id: str, machine_type: str) -> float:
+    """Purchase price: water 35k, ice 160k, with per-ID overrides (ID 3 = 240k)."""
+    mid = str(machine_id).strip()
+    if mid in MACHINE_PRICE_OVERRIDES:
+        return MACHINE_PRICE_OVERRIDES[mid]
+    t = str(machine_type).strip().lower()
+    if t.startswith("ice") or "แข็ง" in t:
+        return MACHINE_PRICE_ICE
+    if t.startswith("water") or "น้ำ" in t:
+        return MACHINE_PRICE_WATER
+    return 0.0
+
+
+def _type_label(machine_type: str) -> str:
+    t = str(machine_type).strip().lower()
+    if t.startswith("ice") or "แข็ง" in t:
+        return "ตู้น้ำแข็ง"
+    if t.startswith("water") or "น้ำ" in t:
+        return "ตู้น้ำ"
+    return str(machine_type).strip() or "—"
+
+
+def _paid_css(remaining: float) -> str:
+    """Green when a machine is fully paid off (remaining <= 0)."""
+    return "color: #16a34a; font-weight: 600" if remaining <= 0 else ""
+
+
+def _dashboard_payback_table(df_master: pd.DataFrame, location_df: pd.DataFrame) -> None:
+    """Per-machine all-time cumulative net profit vs. its purchase price."""
+    if location_df is None or location_df.empty:
+        st.info("No machines in the Location sheet.")
+        return
+    profit = (df_master.groupby("Machine_ID")["Net_Profit"].sum()
+              if not df_master.empty else pd.Series(dtype=float))
+
+    rows = []
+    for _, m in location_df.iterrows():
+        mid = str(m[LOC_MACHINE_ID]).strip()
+        if not mid:
+            continue
+        price = _machine_price(mid, m[LOC_MACHINE_TYPE])
+        cum = round(float(profit.get(mid, 0.0)), 2)
+        rows.append({
+            "ID": mid,
+            "สาขา": str(m[LOC_BRANCH]).strip(),
+            "ประเภท": _type_label(m[LOC_MACHINE_TYPE]),
+            "ราคาตู้": price,
+            "กำไรสะสม": cum,
+            "คงเหลือ": round(price - cum, 2),
+            "ผ่อนแล้ว %": round(cum / price * 100, 1) if price else 0.0,
+        })
+    if not rows:
+        return
+    table = pd.DataFrame(rows)
+    table["_id"] = pd.to_numeric(table["ID"], errors="coerce")
+    table = table.sort_values("_id").drop(columns="_id").reset_index(drop=True)
+
+    styler = (table.style
+              .format({"ราคาตู้": _comma, "กำไรสะสม": _comma, "คงเหลือ": _comma,
+                       "ผ่อนแล้ว %": lambda v: f"{v:,.1f}%"})
+              .apply(lambda s: [_profit_css(v) for v in s], subset=["กำไรสะสม"])
+              .apply(lambda s: [_paid_css(v) for v in s], subset=["คงเหลือ"]))
+    _render_styled_table(styler)
+    st.caption("กำไรสะสมทุกเดือน (ทุกตู้ · ไม่ขึ้นกับตัวกรองด้านบน) − ราคาตู้ = คงเหลือ · "
+               "คงเหลือ ≤ 0 (เขียว) = ผ่อนหมดแล้ว")
+
+
+def render_dashboard(location_df: pd.DataFrame) -> None:
     section_header("📊", "Dashboard — ภาพรวมธุรกิจ",
                    "Revenue, expenses & net profit · filter by branch and month")
     try:
@@ -1882,6 +1955,8 @@ def render_dashboard() -> None:
     _dashboard_table(view)
     st.markdown("**🏢 เปรียบเทียบสาขา · รายเดือน**")
     _dashboard_branch_chart(view)
+    st.markdown("**🏭 ผ่อนตู้ · กำไรสะสมเทียบราคาตู้ (แยกตาม ID · หน่วย: บาท)**")
+    _dashboard_payback_table(df_master, location_df)
 
 
 # ===========================================================================
@@ -1972,7 +2047,7 @@ def main() -> None:
         ["📊 Dashboard", "🏦 ยอดโอนธนาคาร", "📝 Sales Log", "🔧 Maintenance & Expenses"]
     )
     with tab_dash:
-        render_dashboard()
+        render_dashboard(location_df)
     with tab_bank:
         render_bank_transfers()
     with tab_sales:
