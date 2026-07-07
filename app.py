@@ -1847,13 +1847,13 @@ def _dashboard_branch_chart(view: pd.DataFrame) -> None:
 
 
 # --- Machine payback (cumulative net profit vs. purchase price) ------------
-MACHINE_PRICE_WATER = 35000.0     # ตู้น้ำ
+MACHINE_PRICE_WATER = 38000.0     # ตู้น้ำ
 MACHINE_PRICE_ICE = 160000.0      # ตู้น้ำแข็ง
-MACHINE_PRICE_OVERRIDES = {"3": 240000.0}  # per-Machine_ID exceptions
+MACHINE_PRICE_OVERRIDES = {"3": 240000.0, "9": 120000.0}  # per-Machine_ID exceptions
 
 
 def _machine_price(machine_id: str, machine_type: str) -> float:
-    """Purchase price: water 35k, ice 160k, with per-ID overrides (ID 3 = 240k)."""
+    """Purchase price: water 38k, ice 160k, per-ID overrides (ID 3=240k, ID 9=120k)."""
     mid = str(machine_id).strip()
     if mid in MACHINE_PRICE_OVERRIDES:
         return MACHINE_PRICE_OVERRIDES[mid]
