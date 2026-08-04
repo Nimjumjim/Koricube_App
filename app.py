@@ -42,6 +42,7 @@ from typing import Any, List, Optional
 
 import altair as alt
 import pandas as pd
+import pydeck as pdk
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -98,6 +99,17 @@ LOCATION_COLUMNS = [
     LOC_MERCHANT_NO,
     LOC_MACHINES_SHARED,
 ]
+
+# Geo worksheet — per-branch coordinates for the Map & Heatmap tab. READ-ONLY,
+# keyed by Branch_Name so BOTH past (historical) and present branches can be
+# placed on the map. Zone is optional: the heatmap auto-bins by geography and
+# does not need it; it is kept only for tooltips / the demand table.
+WS_GEO = "Geo"
+GEO_BRANCH = "Branch_Name"
+GEO_LAT = "Lat"
+GEO_LNG = "Lng"
+GEO_ZONE = "Zone"
+GEO_COLUMNS = [GEO_BRANCH, GEO_LAT, GEO_LNG, GEO_ZONE]
 
 # Payment-type business values (exact Thai strings as stored in the sheet).
 PAYMENT_CASH_ONLY = "เงินสดเท่านั้น"      # Cash only -> hide period fields
@@ -1510,6 +1522,227 @@ def load_and_prep_dashboard_data() -> pd.DataFrame:
 
 
 # ===========================================================================
+# MAP & HEATMAP — per-branch coordinates (Geo sheet) × sales history
+# ===========================================================================
+# Pins distinguish PRESENT (a machine's Current_Branch in Location) from PAST
+# (branches a machine has left, seen in Sales_Log / legacy history). The heatmap
+# auto-bins every machine-month by geography (pydeck HexagonLayer) and colours
+# each hex by the MEAN of Total_Revenue over its points = average revenue per
+# machine-month (the demand metric).
+PLACEHOLDER_BRANCH = "ไม่ระบุสาขา"
+
+# Pin colours (RGBA) — ice-blue accent for present, muted slate for past.
+PIN_PRESENT_COLOR = [45, 156, 219, 210]
+PIN_PAST_COLOR = [148, 163, 184, 170]
+# Sequential YlOrRd ramp for the demand heatmap (low → high demand).
+HEAT_COLOR_RANGE = [
+    [255, 255, 178], [254, 217, 118], [254, 178, 76],
+    [253, 141, 60], [240, 59, 32], [189, 0, 38],
+]
+# Diverging RdYlGn ramp for the profit heatmap (loss = red → profit = green),
+# used with a symmetric colour domain so white sits at break-even (0 ฿).
+PROFIT_COLOR_RANGE = [
+    [215, 48, 39], [252, 141, 89], [254, 224, 139],
+    [255, 255, 191], [217, 239, 139], [145, 207, 96], [26, 152, 80],
+]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_geo_data() -> pd.DataFrame:
+    """
+    Read the optional ``Geo`` worksheet (Branch_Name, Lat, Lng, Zone).
+
+    Lat/Lng are coerced to floats; rows lacking a valid coordinate are dropped.
+    A missing sheet / empty tab returns an empty DataFrame so the Map tab can
+    show a setup guide instead of crashing.
+    """
+    raw = _fetch_records_df(WS_GEO)
+    if raw.empty:
+        return pd.DataFrame(columns=GEO_COLUMNS)
+    df = pd.DataFrame({
+        GEO_BRANCH: _series_str(raw, GEO_BRANCH, LOC_BRANCH),
+        GEO_LAT: _series_raw(raw, GEO_LAT, "Latitude", "lat").map(clean_number),
+        GEO_LNG: _series_raw(raw, GEO_LNG, "Longitude", "lon", "lng").map(clean_number),
+        GEO_ZONE: _series_str(raw, GEO_ZONE),
+    })
+    df = df[(df[GEO_BRANCH] != "") & df[GEO_LAT].notna() & df[GEO_LNG].notna()]
+    # First coordinate wins if a branch is accidentally listed twice.
+    return df.drop_duplicates(subset=[GEO_BRANCH], keep="first").reset_index(drop=True)
+
+
+def _all_known_branches(location_df: pd.DataFrame,
+                        df_master: pd.DataFrame) -> List[str]:
+    """Every real branch name (present + historical) — drives the setup template."""
+    names: set = set()
+    if not location_df.empty:
+        names.update(location_df[LOC_BRANCH].astype(str).str.strip())
+    if not df_master.empty:
+        names.update(df_master["Branch_Name"].astype(str).str.strip())
+    names.discard("")
+    names.discard(PLACEHOLDER_BRANCH)
+    return sorted(names)
+
+
+def _current_branch_map(location_df: pd.DataFrame) -> dict:
+    """Machine_ID -> its CURRENT branch (from the Location master sheet)."""
+    if location_df.empty:
+        return {}
+    out: dict = {}
+    for _, r in location_df.iterrows():
+        mid = str(r.get(LOC_MACHINE_ID, "")).strip()
+        br = str(r.get(LOC_BRANCH, "")).strip()
+        if mid and br:
+            out[mid] = br
+    return out
+
+
+def _machine_type_lookup(location_df: pd.DataFrame) -> dict:
+    """Machine_ID -> raw Machine_Type ('Ice'/'Water') from the Location sheet."""
+    if location_df.empty or LOC_MACHINE_TYPE not in location_df.columns:
+        return {}
+    return {str(m).strip(): str(t).strip()
+            for m, t in zip(location_df[LOC_MACHINE_ID],
+                            location_df[LOC_MACHINE_TYPE]) if str(m).strip()}
+
+
+def build_map_layers(location_df: pd.DataFrame, df_master: pd.DataFrame,
+                     geo_df: pd.DataFrame, types: Optional[set] = None):
+    """
+    Return ``(present_df, past_df, heat_df, missing_branches)``.
+
+    ``types`` — set of raw Machine_Type values to include ('Ice'/'Water'); None
+    keeps every type. Pins are filtered by each machine's CURRENT type (a machine
+    keeps one type); heat points by the row's Machine_Type.
+
+    * present_df / past_df — one row per branch that currently / formerly hosts
+      machines, with coordinates, the machine list and a machine count.
+    * heat_df — one row per machine-month at its branch coordinate, carrying BOTH
+      Total_Revenue and Net_Profit (+ Machine_Type) so the heatmap can colour by
+      either lens without rebuilding.
+    * missing_branches — branches that appear in pins but have no coordinate yet.
+    """
+    coord = (geo_df.set_index(GEO_BRANCH)[[GEO_LAT, GEO_LNG, GEO_ZONE]]
+             if not geo_df.empty else pd.DataFrame())
+    cur_map = _current_branch_map(location_df)
+    type_map = _machine_type_lookup(location_df)
+
+    def _keep_type(mid: str) -> bool:
+        return types is None or type_map.get(mid) in types
+
+    # Build (Machine_ID, Branch, Status) pairs: present from Location (source of
+    # truth for "now"), past from distinct history where the branch differs.
+    pairs = [(mid, br, "present") for mid, br in cur_map.items()
+             if _keep_type(mid)]
+    seen = {(m, b) for m, b, _ in pairs}
+    if not df_master.empty:
+        hist = (df_master[["Machine_ID", "Branch_Name"]]
+                .astype(str).apply(lambda s: s.str.strip()))
+        hist = hist[(hist["Machine_ID"] != "") & (hist["Branch_Name"] != "")
+                    & (hist["Branch_Name"] != PLACEHOLDER_BRANCH)]
+        for mid, br in hist.drop_duplicates().itertuples(index=False):
+            if br == cur_map.get(mid) or (mid, br) in seen or not _keep_type(mid):
+                continue
+            pairs.append((mid, br, "past"))
+            seen.add((mid, br))
+
+    pdf = pd.DataFrame(pairs, columns=["Machine_ID", "Branch_Name", "Status"])
+    missing = (sorted(set(pdf["Branch_Name"]) - set(coord.index))
+               if not pdf.empty else [])
+    if not pdf.empty and not coord.empty:
+        pdf = pdf.join(coord, on="Branch_Name").dropna(subset=[GEO_LAT, GEO_LNG])
+    else:
+        pdf = pdf.iloc[0:0].assign(**{GEO_LAT: [], GEO_LNG: [], GEO_ZONE: []})
+
+    def _agg(sub: pd.DataFrame) -> pd.DataFrame:
+        cols = ["Branch_Name", "lat", "lng", "Zone", "machines", "count", "radius"]
+        if sub.empty:
+            return pd.DataFrame(columns=cols)
+        out = sub.groupby("Branch_Name").agg(
+            lat=(GEO_LAT, "first"), lng=(GEO_LNG, "first"),
+            Zone=(GEO_ZONE, "first"),
+            machines=("Machine_ID", lambda s: ", ".join(sorted(set(s)))),
+            count=("Machine_ID", "nunique"),
+        ).reset_index()
+        out["radius"] = 80 + out["count"] * 45  # metres; min/max pixels clamp it
+        return out
+
+    present_df = _agg(pdf[pdf["Status"] == "present"])
+    past_df = _agg(pdf[pdf["Status"] == "past"])
+
+    # Heatmap points: every machine-month placed at its branch coordinate,
+    # carrying both metrics so the caller can switch lenses cheaply.
+    heat_cols = ["lat", "lng", "Total_Revenue", "Net_Profit", "Machine_Type",
+                 "Machine_ID", "Branch_Name", "Month_Label"]
+    heat_df = pd.DataFrame(columns=heat_cols)
+    if not df_master.empty and not coord.empty:
+        h = df_master[["Machine_ID", "Branch_Name", "Month_Label", "Machine_Type",
+                       "Total_Revenue", "Net_Profit"]].copy()
+        h["Branch_Name"] = h["Branch_Name"].astype(str).str.strip()
+        if types is not None:
+            h = h[h["Machine_Type"].isin(types)]
+        h = (h.join(coord[[GEO_LAT, GEO_LNG]], on="Branch_Name")
+             .dropna(subset=[GEO_LAT, GEO_LNG]))
+        heat_df = h.rename(columns={GEO_LAT: "lat", GEO_LNG: "lng"})[heat_cols]
+
+    return present_df, past_df, heat_df, missing
+
+
+def branch_demand_table(df_master: pd.DataFrame, geo_df: pd.DataFrame,
+                        types: Optional[set] = None) -> pd.DataFrame:
+    """
+    Per-branch metrics (past + present), filtered by machine ``types``:
+
+    * Avg_Per_Machine_Month — Σ Total_Revenue ÷ machine-months (demand).
+    * Profit_Per_Machine_Month — Σ Net_Profit ÷ machine-months (incl. rent).
+    * Margin — Σ Net_Profit ÷ Σ Total_Revenue (pooled, so it stays stable).
+    * Profit_Per_Cost — Σ Net_Profit ÷ Σ Total_Expenses (return per baht spent).
+    """
+    if df_master.empty:
+        return pd.DataFrame()
+    g = df_master.copy()
+    g["Branch_Name"] = g["Branch_Name"].astype(str).str.strip()
+    g = g[(g["Branch_Name"] != "") & (g["Branch_Name"] != PLACEHOLDER_BRANCH)]
+    if types is not None:
+        g = g[g["Machine_Type"].isin(types)]
+    if g.empty:
+        return pd.DataFrame()
+    agg = g.groupby("Branch_Name").agg(
+        Total_Revenue=("Total_Revenue", "sum"),
+        Total_Profit=("Net_Profit", "sum"),
+        Total_Expenses=("Total_Expenses", "sum"),
+        Machine_Months=("Total_Revenue", "size"),
+        Machines=("Machine_ID", "nunique"),
+        Months=("Month_Label", "nunique"),
+    ).reset_index()
+    mm = agg["Machine_Months"].replace(0, pd.NA)
+    agg["Avg_Per_Machine_Month"] = agg["Total_Revenue"] / mm
+    agg["Profit_Per_Machine_Month"] = agg["Total_Profit"] / mm
+    agg["Margin"] = agg["Total_Profit"] / agg["Total_Revenue"].replace(0, pd.NA)
+    agg["Profit_Per_Cost"] = (
+        agg["Total_Profit"] / agg["Total_Expenses"].replace(0, pd.NA))
+    zmap = (geo_df.set_index(GEO_BRANCH)[GEO_ZONE].to_dict()
+            if not geo_df.empty else {})
+    agg["Zone"] = agg["Branch_Name"].map(zmap).fillna("")
+    return agg.sort_values("Avg_Per_Machine_Month",
+                           ascending=False).reset_index(drop=True)
+
+
+def _map_view_state(*frames: pd.DataFrame, pitch: float = 0.0) -> pdk.ViewState:
+    """Centre the map on the mean of all supplied coordinates (Thailand fallback)."""
+    lats: List[float] = []
+    lngs: List[float] = []
+    for f in frames:
+        if not f.empty:
+            lats += f["lat"].dropna().tolist()
+            lngs += f["lng"].dropna().tolist()
+    if lats:
+        return pdk.ViewState(latitude=sum(lats) / len(lats),
+                             longitude=sum(lngs) / len(lngs),
+                             zoom=11, pitch=pitch)
+    return pdk.ViewState(latitude=13.7563, longitude=100.5018, zoom=5, pitch=pitch)
+
+
+# ===========================================================================
 # BANK TRANSFERS — Raw_Email settlements NOT yet reconciled in Sales_Log
 # ===========================================================================
 PENDING_VALUE_COLS = ["Trans_Amount", "Commission", "VAT", "Net_Transfer"]
@@ -2004,6 +2237,228 @@ def render_dashboard(location_df: pd.DataFrame) -> None:
 
 
 # ===========================================================================
+# UI — MAP & HEATMAP (machine locations + area demand)
+# ===========================================================================
+def _render_geo_setup(location_df: pd.DataFrame, df_master: pd.DataFrame) -> None:
+    """Shown when the Geo sheet is missing: how to add it + a pre-filled template."""
+    st.info(
+        "ยังไม่มีพิกัดสาขา — สร้างแท็บชื่อ **Geo** ใน Google Sheet `Koricube_Database` "
+        "โดยมีหัวคอลัมน์แถวแรก: **Branch_Name · Lat · Lng · Zone** "
+        "แล้วกรอกพิกัดของแต่ละสาขา (Zone จะเว้นว่างก็ได้ — heatmap จับกลุ่มให้อัตโนมัติ)"
+    )
+    branches = _all_known_branches(location_df, df_master)
+    if not branches:
+        st.caption("ยังไม่มีชื่อสาขาในระบบ — เพิ่มตู้ใน Location หรือบันทึก Sales_Log ก่อน")
+        return
+    template = pd.DataFrame({GEO_BRANCH: branches, GEO_LAT: "",
+                             GEO_LNG: "", GEO_ZONE: ""})
+    st.markdown(f"**สาขาที่ต้องกรอกพิกัด · {len(branches)} แห่ง (อดีต+ปัจจุบัน):**")
+    st.dataframe(template, use_container_width=True, hide_index=True)
+    st.download_button(
+        "⬇️ ดาวน์โหลด template Geo (CSV)",
+        template.to_csv(index=False).encode("utf-8-sig"),
+        file_name="geo_template.csv", mime="text/csv",
+    )
+    st.caption("กรอก Lat/Lng เป็นทศนิยม เช่น 18.7883, 98.9853 (Google Maps: คลิกขวา → "
+               "คัดลอกพิกัด) → วางลงแท็บ Geo → กด 🔄 Refresh master data")
+
+
+def _pins_deck(present_df: pd.DataFrame, past_df: pd.DataFrame,
+               show: str) -> pdk.Deck:
+    """Scatterplot pins, filtered by the past/present selector."""
+    layers = []
+    if show in ("ทั้งหมด", "อดีต") and not past_df.empty:
+        layers.append(pdk.Layer(
+            "ScatterplotLayer", data=past_df, get_position="[lng, lat]",
+            get_fill_color=PIN_PAST_COLOR, get_radius="radius",
+            radius_min_pixels=6, radius_max_pixels=42, stroked=True,
+            get_line_color=[255, 255, 255], line_width_min_pixels=1,
+            pickable=True,
+        ))
+    if show in ("ทั้งหมด", "ปัจจุบัน") and not present_df.empty:
+        layers.append(pdk.Layer(
+            "ScatterplotLayer", data=present_df, get_position="[lng, lat]",
+            get_fill_color=PIN_PRESENT_COLOR, get_radius="radius",
+            radius_min_pixels=7, radius_max_pixels=48, stroked=True,
+            get_line_color=[255, 255, 255], line_width_min_pixels=1,
+            pickable=True,
+        ))
+    return pdk.Deck(
+        layers=layers,
+        initial_view_state=_map_view_state(present_df, past_df),
+        map_provider="carto", map_style="light",
+        tooltip={"html": "<b>{Branch_Name}</b><br/>ตู้: {machines}<br/>"
+                          "จำนวน: {count}"},
+    )
+
+
+def _heat_deck(heat_df: pd.DataFrame, radius_m: int, extruded: bool,
+               mode: str, normalize: bool) -> pdk.Deck:
+    """
+    Hexagon heatmap coloured by the MEAN of a per-machine-month weight.
+
+    mode 'demand' → weight = Total_Revenue (avg revenue / machine-month). When
+      ``normalize`` (the 'all types' view) each point is divided by its type's
+      average so ice doesn't dominate water; 1.0 then means "typical for type".
+    mode 'profit' → weight = Net_Profit (avg profit / machine-month, incl. rent),
+      on a diverging palette + symmetric domain: red = loss, green = profit.
+    """
+    df = heat_df.copy()
+    if mode == "profit":
+        df["weight"] = df["Net_Profit"]
+        extruded = False  # negative elevation is meaningless — keep it flat
+        # Symmetric domain around 0 so white lands on break-even. Scaled to the
+        # robust spread of per-branch mean profit (ignores single-month noise).
+        per_branch = df.groupby("Branch_Name")["weight"].mean().abs()
+        span = max(float(per_branch.quantile(0.9)) if not per_branch.empty
+                   else 0.0, 1.0)
+        color_range, color_domain = PROFIT_COLOR_RANGE, [-span, span]
+        unit = "฿ กำไร/ตู้-เดือน"
+    else:
+        if normalize:
+            type_avg = df.groupby("Machine_Type")["Total_Revenue"].transform("mean")
+            df["weight"] = df["Total_Revenue"] / type_avg.replace(0, pd.NA)
+            unit = "(ดัชนี · 1.0=เฉลี่ยของประเภท)"
+        else:
+            df["weight"] = df["Total_Revenue"]
+            unit = "฿ ยอด/ตู้-เดือน"
+        color_range, color_domain = HEAT_COLOR_RANGE, None
+    df = df.dropna(subset=["weight"])
+
+    # NOTE: pydeck turns every bare string kwarg into a "@@=" JS-expression
+    # accessor. For the aggregation ENUMS we must pass a *quoted* string so
+    # pydeck emits the literal "MEAN" — otherwise deck.gl evaluates `MEAN` as an
+    # undefined identifier and silently falls back to SUM, breaking the metric.
+    kw = dict(
+        get_color_weight="weight", color_aggregation="'MEAN'",
+        get_elevation_weight="weight", elevation_aggregation="'MEAN'",
+        color_range=color_range, radius=radius_m, coverage=0.9,
+        extruded=extruded, elevation_scale=0.05 if extruded else 0,
+        pickable=True,
+    )
+    if color_domain is not None:
+        kw["color_domain"] = color_domain
+    layer = pdk.Layer("HexagonLayer", data=df, get_position="[lng, lat]", **kw)
+    return pdk.Deck(
+        layers=[layer],
+        initial_view_state=_map_view_state(df, pitch=45 if extruded else 0),
+        map_provider="carto", map_style="light",
+        tooltip={"html": "ค่าเฉลี่ยพื้นที่ ≈ <b>{colorValue}</b> " + unit},
+    )
+
+
+def _render_demand_table(demand: pd.DataFrame, mode: str) -> None:
+    """Per-branch table: demand (revenue) + profitability (profit, margin, /cost)."""
+    st.markdown("**📋 สรุปรายสาขา · เฉลี่ยต่อตู้-เดือน · รวมค่าเช่า · รวมอดีต→ปัจจุบัน**")
+    sort_col = ("Profit_Per_Machine_Month" if mode == "profit"
+                else "Avg_Per_Machine_Month")
+    d = demand.sort_values(sort_col, ascending=False).copy()
+    d["Margin_%"] = d["Margin"] * 100
+    show = d.rename(columns={
+        "Branch_Name": "สาขา", "Zone": "โซน",
+        "Avg_Per_Machine_Month": "ยอด/ตู้-เดือน",
+        "Profit_Per_Machine_Month": "กำไร/ตู้-เดือน",
+        "Margin_%": "margin %", "Profit_Per_Cost": "กำไร/ทุน",
+        "Machine_Months": "ตู้-เดือน", "Machines": "จำนวนตู้",
+    })
+    order = ["สาขา", "โซน", "ยอด/ตู้-เดือน", "กำไร/ตู้-เดือน", "margin %",
+             "กำไร/ทุน", "ตู้-เดือน", "จำนวนตู้"]
+    rev_max = max(1.0, float(demand["Avg_Per_Machine_Month"].max() or 0))
+    st.dataframe(
+        show[order], use_container_width=True, hide_index=True,
+        column_config={
+            "ยอด/ตู้-เดือน": st.column_config.ProgressColumn(
+                "ยอด/ตู้-เดือน", format="%.0f ฿", min_value=0.0, max_value=rev_max),
+            "กำไร/ตู้-เดือน": st.column_config.NumberColumn(format="%.0f ฿"),
+            "margin %": st.column_config.NumberColumn(format="%.1f%%"),
+            "กำไร/ทุน": st.column_config.NumberColumn(format="%.2f×"),
+        },
+    )
+    st.caption("กำไร/ตู้-เดือน · margin · กำไร/ทุน หักค่าใช้จ่ายครบ (ค่าเช่า+น้ำ+ไฟ+ซ่อม) · "
+               "ค่าติดลบ = ขาดทุน")
+
+
+# Machine-type filter options: label -> set of raw Machine_Type values (None=all).
+MAP_TYPE_OPTIONS = {"ทั้งหมด": None, "💧 น้ำ": {"Water"}, "🧊 น้ำแข็ง": {"Ice"}}
+
+
+def render_map(location_df: pd.DataFrame) -> None:
+    section_header("🗺️", "แผนที่ & Heatmap — ที่ตั้งตู้ · ความต้องการ & กำไรรายพื้นที่",
+                   "Pins by past/present location · demand & profit heatmap "
+                   "(per machine-month, rent included)")
+    geo_df = fetch_geo_data()
+    try:
+        df_master = load_and_prep_dashboard_data()
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"Could not load sales history: {exc}")
+        df_master = pd.DataFrame()
+
+    if geo_df.empty:
+        _render_geo_setup(location_df, df_master)
+        return
+
+    # Machine-type filter — applies to pins, heatmap AND table.
+    sel_type_label = st.radio("ประเภทตู้", list(MAP_TYPE_OPTIONS), horizontal=True,
+                              key="map_type_filter")
+    sel_types = MAP_TYPE_OPTIONS[sel_type_label]
+    is_all_types = sel_types is None
+
+    present_df, past_df, heat_df, missing = build_map_layers(
+        location_df, df_master, geo_df, types=sel_types)
+    if missing:
+        st.warning("⚠️ ยังไม่มีพิกัดสำหรับสาขา (จะไม่ขึ้นบนแผนที่): "
+                   + " · ".join(missing))
+
+    tab_pins, tab_heat = st.tabs(["📍 หมุดที่ตั้งตู้", "🔥 Heatmap พื้นที่"])
+
+    with tab_pins:
+        if present_df.empty and past_df.empty:
+            st.info("ยังไม่มีหมุด — ตรวจว่าชื่อสาขาในชีต Geo ตรงกับใน Location/Sales_Log")
+        else:
+            show = st.radio("แสดง", ["ทั้งหมด", "ปัจจุบัน", "อดีต"],
+                            horizontal=True, key="map_pin_filter")
+            st.caption("🔵 ปัจจุบัน (ตู้อยู่ตอนนี้) · ⚪ อดีต (สาขาที่ตู้เคยอยู่) · "
+                       "ขนาดหมุด = จำนวนตู้")
+            st.pydeck_chart(_pins_deck(present_df, past_df, show),
+                            use_container_width=True)
+
+    with tab_heat:
+        if heat_df.empty:
+            st.info("ยังไม่มีข้อมูลยอดขายที่จับคู่พิกัดได้สำหรับทำ heatmap")
+        else:
+            metric = st.radio(
+                "สีของ heatmap วัดอะไร",
+                ["ความต้องการ (ยอดขาย)", "กำไรสุทธิ (รวมค่าเช่า)"],
+                horizontal=True, key="heat_metric")
+            mode = "profit" if metric.startswith("กำไร") else "demand"
+
+            c1, c2 = st.columns([3, 1])
+            radius_m = c1.slider("ขนาดพื้นที่จับกลุ่ม (เมตร)", 200, 3000, 800, 100,
+                                 key="heat_radius")
+            extruded = c2.toggle("มุมมอง 3D", value=False, key="heat_3d",
+                                 disabled=(mode == "profit"))
+
+            if mode == "profit":
+                st.caption("🔴 แดง = ขาดทุน · ⚪ ≈ เท่าทุน · 🟢 เขียว = กำไร "
+                           "(กำไรสุทธิ/ตู้-เดือน หักค่าเช่า+น้ำ+ไฟ+ซ่อม) · รวมอดีต→ปัจจุบัน")
+            elif is_all_types:
+                st.caption("โหมด 'ทั้งหมด': สีเป็น **ดัชนี** = ยอด ÷ ค่าเฉลี่ยของประเภทตู้ "
+                           "(1.0 = ปกติ) เทียบน้ำ/น้ำแข็งแบบแฟร์ · เข้ม = ต้องการสูง")
+            else:
+                st.caption("สีเข้ม = ยอดเฉลี่ยต่อตู้-เดือนสูง (ความต้องการสูง) · "
+                           "รวมอดีต→ปัจจุบัน")
+
+            st.pydeck_chart(
+                _heat_deck(heat_df, radius_m, extruded, mode,
+                           normalize=is_all_types),
+                use_container_width=True)
+
+            demand = branch_demand_table(df_master, geo_df, types=sel_types)
+            if not demand.empty:
+                _render_demand_table(demand, mode)
+
+
+# ===========================================================================
 # UI — BANK TRANSFERS (Raw_Email pending reconciliation)
 # ===========================================================================
 def render_bank_transfers() -> None:
@@ -2071,6 +2526,7 @@ def main() -> None:
         if st.button("🔄 Refresh master data", use_container_width=True):
             fetch_location_data.clear()
             fetch_raw_email_data.clear()        # bank-transfer lookups
+            fetch_geo_data.clear()              # branch coordinates (map)
             load_and_prep_dashboard_data.clear()  # dashboard master data
             load_pending_transfers.clear()        # pending-transfers tab
             _load_machine_prices.clear()          # machine prices (payback)
@@ -2088,11 +2544,14 @@ def main() -> None:
         st.stop()
 
     # --- Feature tabs · Dashboard is the FIRST (default landing) tab --------
-    tab_dash, tab_bank, tab_sales, tab_maint = st.tabs(
-        ["📊 Dashboard", "🏦 ยอดโอนธนาคาร", "📝 Sales Log", "🔧 Maintenance & Expenses"]
+    tab_dash, tab_map, tab_bank, tab_sales, tab_maint = st.tabs(
+        ["📊 Dashboard", "🗺️ แผนที่ & Heatmap", "🏦 ยอดโอนธนาคาร",
+         "📝 Sales Log", "🔧 Maintenance & Expenses"]
     )
     with tab_dash:
         render_dashboard(location_df)
+    with tab_map:
+        render_map(location_df)
     with tab_bank:
         render_bank_transfers()
     with tab_sales:
