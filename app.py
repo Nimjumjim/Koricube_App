@@ -34,6 +34,8 @@ Author: Koricube Engineering
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, date
@@ -1534,10 +1536,11 @@ PLACEHOLDER_BRANCH = "ไม่ระบุสาขา"
 # Pin colours (RGBA) — ice-blue accent for present, muted slate for past.
 PIN_PRESENT_COLOR = [45, 156, 219, 210]
 PIN_PAST_COLOR = [148, 163, 184, 170]
-# Sequential YlOrRd ramp for the demand heatmap (low → high demand).
+# Single-hue Reds ramp (faint pink → deep red) for the demand heatmap, kept
+# light so the basemap streets/labels stay visible through it.
 HEAT_COLOR_RANGE = [
-    [255, 255, 178], [254, 217, 118], [254, 178, 76],
-    [253, 141, 60], [240, 59, 32], [189, 0, 38],
+    [254, 224, 210], [252, 174, 145], [251, 106, 74],
+    [222, 45, 38], [165, 15, 21],
 ]
 # Diverging RdYlGn ramp for the profit heatmap (loss = red → profit = green),
 # used with a symmetric colour domain so white sits at break-even (0 ฿).
@@ -1545,6 +1548,13 @@ PROFIT_COLOR_RANGE = [
     [215, 48, 39], [252, 141, 89], [254, 224, 139],
     [255, 255, 191], [217, 239, 139], [145, 207, 96], [26, 152, 80],
 ]
+# Heatmap fill translucency so roads/labels underneath stay readable.
+HEAT_OPACITY = 0.45
+
+# Bundled Chiang Mai tambon (subdistrict) boundaries — source: HDX COD-AB
+# Thailand ADM3 (OCHA, 2019), trimmed to Chiang Mai + rounded to 5 decimals.
+TAMBON_GEOJSON_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "th_adm3_chiangmai.geojson")
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1740,6 +1750,72 @@ def _map_view_state(*frames: pd.DataFrame, pitch: float = 0.0) -> pdk.ViewState:
                              longitude=sum(lngs) / len(lngs),
                              zoom=11, pitch=pitch)
     return pdk.ViewState(latitude=13.7563, longitude=100.5018, zoom=5, pitch=pitch)
+
+
+# --- Tambon (subdistrict) boundaries — official zones for the heatmap ------
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_tambon_geojson() -> list:
+    """Load the bundled Chiang Mai tambon polygons (empty list if unavailable)."""
+    try:
+        with open(TAMBON_GEOJSON_PATH, encoding="utf-8") as fh:
+            return json.load(fh).get("features", [])
+    except Exception:  # noqa: BLE001 - missing/corrupt file -> hexagon fallback
+        return []
+
+
+def _point_in_polygon(lng: float, lat: float, rings: list) -> bool:
+    """Ray-casting test against one polygon (outer ring + holes; even-odd)."""
+    inside = False
+    for ring in rings:
+        n = len(ring)
+        j = n - 1
+        for i in range(n):
+            xi, yi = ring[i][0], ring[i][1]
+            xj, yj = ring[j][0], ring[j][1]
+            if ((yi > lat) != (yj > lat)) and (
+                    lng < (xj - xi) * (lat - yi) / ((yj - yi) or 1e-12) + xi):
+                inside = not inside
+            j = i
+    return inside
+
+
+def _tambon_of(lng: float, lat: float, features: list) -> Optional[dict]:
+    """Return the tambon feature containing the point, or None."""
+    for ft in features:
+        geom = ft.get("geometry", {})
+        coords, gtype = geom.get("coordinates"), geom.get("type")
+        if gtype == "Polygon" and _point_in_polygon(lng, lat, coords):
+            return ft
+        if gtype == "MultiPolygon" and any(
+                _point_in_polygon(lng, lat, poly) for poly in coords):
+            return ft
+    return None
+
+
+def assign_branches_to_tambon(geo_df: pd.DataFrame, features: list) -> dict:
+    """Branch_Name -> its tambon feature's properties (pcode/tambon/amphoe)."""
+    out: dict = {}
+    if geo_df.empty or not features:
+        return out
+    for _, r in geo_df.iterrows():
+        ft = _tambon_of(float(r[GEO_LNG]), float(r[GEO_LAT]), features)
+        if ft is not None:
+            out[str(r[GEO_BRANCH]).strip()] = ft["properties"]
+    return out
+
+
+def _interp_color(t: float, ramp: list, alpha: int = 200) -> list:
+    """Linear-interpolate an RGBA colour along a ramp for t in [0, 1]."""
+    t = max(0.0, min(1.0, t))
+    n = len(ramp) - 1
+    if n <= 0:
+        c = ramp[0]
+        return [c[0], c[1], c[2], alpha]
+    x = t * n
+    i = min(int(x), n - 1)
+    f = x - i
+    a, b = ramp[i], ramp[i + 1]
+    return [round(a[k] + (b[k] - a[k]) * f) for k in range(3)] + [alpha]
 
 
 # ===========================================================================
@@ -2334,7 +2410,7 @@ def _heat_deck(heat_df: pd.DataFrame, radius_m: int, extruded: bool,
         get_elevation_weight="weight", elevation_aggregation="'MEAN'",
         color_range=color_range, radius=radius_m, coverage=0.9,
         extruded=extruded, elevation_scale=0.05 if extruded else 0,
-        pickable=True,
+        opacity=HEAT_OPACITY, pickable=True,
     )
     if color_domain is not None:
         kw["color_domain"] = color_domain
@@ -2342,9 +2418,100 @@ def _heat_deck(heat_df: pd.DataFrame, radius_m: int, extruded: bool,
     return pdk.Deck(
         layers=[layer],
         initial_view_state=_map_view_state(df, pitch=45 if extruded else 0),
-        map_provider="carto", map_style="light",
+        map_provider="carto", map_style="road",  # Voyager: streets + labels show
         tooltip={"html": "ค่าเฉลี่ยพื้นที่ ≈ <b>{colorValue}</b> " + unit},
     )
+
+
+def _tambon_metric(heat_df: pd.DataFrame, mode: str, normalize: bool) -> pd.DataFrame:
+    """Per-branch weight (same lens as the hexagon) → MEAN per branch."""
+    df = heat_df.copy()
+    if mode == "profit":
+        df["w"] = df["Net_Profit"]
+    elif normalize:
+        type_avg = df.groupby("Machine_Type")["Total_Revenue"].transform("mean")
+        df["w"] = df["Total_Revenue"] / type_avg.replace(0, pd.NA)
+    else:
+        df["w"] = df["Total_Revenue"]
+    df = df.dropna(subset=["w"])
+    return df.groupby("Branch_Name").agg(w=("w", "mean"),
+                                         lat=("lat", "first"),
+                                         lng=("lng", "first")).reset_index()
+
+
+def _tambon_deck(heat_df: pd.DataFrame, branch_tambon: dict, feat_by_pcode: dict,
+                 mode: str, normalize: bool):
+    """
+    Colour each official tambon polygon by the MEAN of its branches' metric.
+
+    demand → single-hue reds (light→dark), domain [min, max] across tambons.
+    profit → diverging red↔green on a symmetric domain (white = break-even).
+    Returns (deck, n_tambons); deck is None when nothing maps to a tambon.
+    """
+    per_branch = _tambon_metric(heat_df, mode, normalize)
+    per_branch["pcode"] = per_branch["Branch_Name"].map(
+        lambda b: (branch_tambon.get(b) or {}).get("pcode"))
+    per_branch = per_branch[per_branch["pcode"].notna()]
+    if per_branch.empty:
+        return None, 0
+
+    agg = per_branch.groupby("pcode").agg(
+        val=("w", "mean"),
+        branches=("Branch_Name", lambda s: ", ".join(sorted(set(s)))),
+    ).reset_index()
+
+    if mode == "profit":
+        ramp = PROFIT_COLOR_RANGE
+        span = max(float(agg["val"].abs().max()), 1.0)
+        unit = "฿ กำไร/ตู้-เดือน"
+    else:
+        ramp = HEAT_COLOR_RANGE
+        vmin, vmax = float(agg["val"].min()), float(agg["val"].max())
+        unit = "(ดัชนี)" if normalize else "฿ ยอด/ตู้-เดือน"
+
+    records = []
+    for _, row in agg.iterrows():
+        feat = feat_by_pcode.get(row["pcode"])
+        if not feat:
+            continue
+        val = float(row["val"])
+        if mode == "profit":
+            t = (val + span) / (2 * span)
+        else:
+            t = (val - vmin) / ((vmax - vmin) or 1.0)
+        fill = _interp_color(t, ramp, alpha=205)
+        props = feat["properties"]
+        base = {"tambon": props.get("tambon", ""), "amphoe": props.get("amphoe", ""),
+                "val": f"{val:,.0f}" if mode != "demand" or not normalize
+                       else f"{val:.2f}",
+                "unit": unit, "branches": row["branches"], "fill": fill}
+        geom = feat["geometry"]
+        polys = (geom["coordinates"] if geom["type"] == "MultiPolygon"
+                 else [geom["coordinates"]])
+        for poly in polys:  # explode MultiPolygon so PolygonLayer + tooltip stay flat
+            rec = dict(base)
+            rec["polygon"] = poly
+            records.append(rec)
+
+    dots = (heat_df.drop_duplicates("Branch_Name")[["lng", "lat"]]
+            .to_dict("records"))
+    layers = [
+        pdk.Layer("PolygonLayer", data=records, get_polygon="polygon",
+                  get_fill_color="fill", get_line_color=[70, 70, 70],
+                  line_width_min_pixels=1, stroked=True, filled=True,
+                  opacity=0.55, pickable=True),
+        pdk.Layer("ScatterplotLayer", data=dots, get_position="[lng, lat]",
+                  get_fill_color=[255, 255, 255, 235], get_line_color=[60, 60, 60],
+                  line_width_min_pixels=1, stroked=True, get_radius=40,
+                  radius_min_pixels=3, radius_max_pixels=6),
+    ]
+    deck = pdk.Deck(
+        layers=layers, initial_view_state=_map_view_state(heat_df),
+        map_provider="carto", map_style="road",
+        tooltip={"html": "<b>ต.{tambon}</b> · อ.{amphoe}<br/>"
+                          "{val} {unit}<br/>สาขา: {branches}"},
+    )
+    return deck, len(agg)
 
 
 def _render_demand_table(demand: pd.DataFrame, mode: str) -> None:
@@ -2426,17 +2593,15 @@ def render_map(location_df: pd.DataFrame) -> None:
         if heat_df.empty:
             st.info("ยังไม่มีข้อมูลยอดขายที่จับคู่พิกัดได้สำหรับทำ heatmap")
         else:
-            metric = st.radio(
-                "สีของ heatmap วัดอะไร",
+            c1, c2 = st.columns(2)
+            metric = c1.radio(
+                "สีวัดอะไร",
                 ["ความต้องการ (ยอดขาย)", "กำไรสุทธิ (รวมค่าเช่า)"],
-                horizontal=True, key="heat_metric")
+                key="heat_metric")
+            shape = c2.radio("รูปแบบโซน", ["ตำบล (เขตจริง)", "hexagon (จับกลุ่ม)"],
+                             key="heat_shape")
             mode = "profit" if metric.startswith("กำไร") else "demand"
-
-            c1, c2 = st.columns([3, 1])
-            radius_m = c1.slider("ขนาดพื้นที่จับกลุ่ม (เมตร)", 200, 3000, 800, 100,
-                                 key="heat_radius")
-            extruded = c2.toggle("มุมมอง 3D", value=False, key="heat_3d",
-                                 disabled=(mode == "profit"))
+            by_tambon = shape.startswith("ตำบล")
 
             if mode == "profit":
                 st.caption("🔴 แดง = ขาดทุน · ⚪ ≈ เท่าทุน · 🟢 เขียว = กำไร "
@@ -2448,10 +2613,29 @@ def render_map(location_df: pd.DataFrame) -> None:
                 st.caption("สีเข้ม = ยอดเฉลี่ยต่อตู้-เดือนสูง (ความต้องการสูง) · "
                            "รวมอดีต→ปัจจุบัน")
 
-            st.pydeck_chart(
-                _heat_deck(heat_df, radius_m, extruded, mode,
-                           normalize=is_all_types),
-                use_container_width=True)
+            if by_tambon:
+                features = fetch_tambon_geojson()
+                branch_tambon = assign_branches_to_tambon(geo_df, features)
+                feat_by_pcode = {ft["properties"]["pcode"]: ft for ft in features}
+                deck, n = _tambon_deck(heat_df, branch_tambon, feat_by_pcode,
+                                       mode, normalize=is_all_types)
+                if deck is None:
+                    st.warning("จับคู่สาขากับตำบลไม่ได้ (พิกัดอาจอยู่นอกเชียงใหม่) — "
+                               "ลองสลับไปโหมด hexagon")
+                else:
+                    st.caption(f"⬡ ระบายสีตามขอบเขต **{n} ตำบล** ที่มีตู้ · จุดขาว = ที่ตั้งสาขา "
+                               "· วางเมาส์ดูค่า (ขอบเขต: HDX COD-AB)")
+                    st.pydeck_chart(deck, use_container_width=True)
+            else:
+                cc1, cc2 = st.columns([3, 1])
+                radius_m = cc1.slider("ขนาดพื้นที่จับกลุ่ม (เมตร)", 200, 3000, 800,
+                                      100, key="heat_radius")
+                extruded = cc2.toggle("มุมมอง 3D", value=False, key="heat_3d",
+                                      disabled=(mode == "profit"))
+                st.pydeck_chart(
+                    _heat_deck(heat_df, radius_m, extruded, mode,
+                               normalize=is_all_types),
+                    use_container_width=True)
 
             demand = branch_demand_table(df_master, geo_df, types=sel_types)
             if not demand.empty:
