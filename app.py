@@ -34,7 +34,9 @@ Author: Koricube Engineering
 
 from __future__ import annotations
 
+import base64
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -1818,6 +1820,80 @@ def _interp_color(t: float, ramp: list, alpha: int = 200) -> list:
     return [round(a[k] + (b[k] - a[k]) * f) for k in range(3)] + [alpha]
 
 
+# --- Custom zones (user-defined via the Geo "Zone" column) -----------------
+# Tableau-10 qualitative palette — one colour per zone (identity, not a metric).
+ZONE_PALETTE = [
+    [31, 119, 180], [255, 127, 14], [44, 160, 44], [214, 39, 40],
+    [148, 103, 189], [140, 86, 75], [23, 190, 207], [227, 119, 194],
+    [188, 189, 34], [127, 127, 127],
+]
+
+
+def _zone_color_map(zones: list) -> dict:
+    """Deterministic zone -> RGB (stable order so colours don't shuffle)."""
+    return {z: ZONE_PALETTE[i % len(ZONE_PALETTE)]
+            for i, z in enumerate(sorted(zones))}
+
+
+def _convex_hull(pts: list) -> list:
+    """Andrew's monotone-chain convex hull of (x, y) points (CCW, open ring)."""
+    pts = sorted(set((round(x, 7), round(y, 7)) for x, y in pts))
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _zone_hull(points: list, lat0: float, r_deg: float = 0.0022,
+               n: int = 16) -> list:
+    """
+    Rounded boundary enclosing a zone's branch points with padding.
+
+    Each point is expanded to a small circle and the convex hull of all the
+    circle vertices is taken — so 1 point -> circle, 2 -> capsule, 3+ -> a
+    rounded region. Returns a closed [lng, lat] ring.
+    """
+    kx = 1.0 / max(math.cos(math.radians(lat0)), 1e-6)  # widen lng near equator
+    verts = []
+    for x, y in points:
+        for i in range(n):
+            a = 2 * math.pi * i / n
+            verts.append((x + r_deg * kx * math.cos(a), y + r_deg * math.sin(a)))
+    hull = _convex_hull(verts)
+    if not hull:
+        return []
+    ring = [[round(x, 6), round(y, 6)] for x, y in hull]
+    ring.append(ring[0])  # close the ring
+    return ring
+
+
+def _teardrop_icon(rgb: list) -> dict:
+    """A classic teardrop map-pin (coloured body + white hole) as a data-URI icon."""
+    color = f"rgb({rgb[0]},{rgb[1]},{rgb[2]})"
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="60" '
+        'viewBox="0 0 24 30"><path d="M12 0C5.37 0 0 5.37 0 12c0 8.25 12 18 12 18'
+        's12-9.75 12-18C24 5.37 18.63 0 12 0z" fill="' + color + '" '
+        'stroke="#ffffff" stroke-width="1.2"/>'
+        '<circle cx="12" cy="12" r="4.6" fill="#ffffff"/></svg>')
+    uri = "data:image/svg+xml;base64," + base64.b64encode(
+        svg.encode("utf-8")).decode("ascii")
+    return {"url": uri, "width": 48, "height": 60, "anchorY": 60, "mask": False}
+
+
 # ===========================================================================
 # BANK TRANSFERS — Raw_Email settlements NOT yet reconciled in Sales_Log
 # ===========================================================================
@@ -2545,6 +2621,141 @@ def _render_demand_table(demand: pd.DataFrame, mode: str) -> None:
                "ค่าติดลบ = ขาดทุน")
 
 
+def _zone_pins_frame(df_master: pd.DataFrame, geo_df: pd.DataFrame,
+                     types: Optional[set]) -> pd.DataFrame:
+    """One row per branch with coords, custom Zone and per-machine-month metrics."""
+    bd = branch_demand_table(df_master, geo_df, types=types)
+    if bd.empty or geo_df.empty:
+        return pd.DataFrame()
+    coord = geo_df.set_index(GEO_BRANCH)[[GEO_LAT, GEO_LNG]]
+    pins = bd.merge(coord, left_on="Branch_Name", right_index=True, how="inner")
+    pins = pins.rename(columns={GEO_LAT: "lat", GEO_LNG: "lng"})
+    pins = pins[pins["Zone"].astype(str).str.strip() != ""]
+    return pins
+
+
+def _zone_map_deck(pins: pd.DataFrame, zone_colors: dict):
+    """Teardrop pins coloured by zone + a rounded boundary hull per zone."""
+    polys = []
+    for zone, grp in pins.groupby("Zone"):
+        ring = _zone_hull(list(zip(grp["lng"], grp["lat"])), float(grp["lat"].mean()))
+        if not ring:
+            continue
+        rgb = zone_colors.get(zone, [120, 120, 120])
+        polys.append({"polygon": [ring], "zone": zone,
+                      "fill": rgb + [40], "line": rgb + [220]})
+
+    recs = []
+    for _, r in pins.iterrows():
+        rgb = zone_colors.get(r["Zone"], [120, 120, 120])
+        icon = _teardrop_icon(rgb)
+        icon["id"] = f"z-{r['Zone']}"
+        recs.append({
+            "lng": float(r["lng"]), "lat": float(r["lat"]),
+            "branch": r["Branch_Name"], "zone": r["Zone"],
+            "rev": f"{r['Avg_Per_Machine_Month']:,.0f}",
+            "profit": f"{r['Profit_Per_Machine_Month']:,.0f}",
+            "icon": icon,
+        })
+
+    layers = [
+        pdk.Layer("PolygonLayer", data=polys, get_polygon="polygon",
+                  get_fill_color="fill", get_line_color="line",
+                  line_width_min_pixels=2, stroked=True, filled=True,
+                  pickable=False),
+        pdk.Layer("IconLayer", data=recs, id="zonepins",
+                  get_position="[lng, lat]", get_icon="icon",
+                  get_size=44, size_units="pixels", pickable=True),
+    ]
+    return pdk.Deck(
+        layers=layers, initial_view_state=_map_view_state(pins),
+        map_provider="carto", map_style="road",
+        tooltip={"html": "<b>{branch}</b> · เขต {zone}<br/>"
+                          "ยอด {rev} ฿/ตู้-เดือน · กำไร {profit} ฿"},
+    )
+
+
+def _render_branch_detail(df_master: pd.DataFrame, branch: str) -> None:
+    """Drill-down shown below the map when a pin is clicked."""
+    sub = df_master[df_master["Branch_Name"].astype(str).str.strip() == branch]
+    if sub.empty:
+        st.info(f"ไม่มีข้อมูลยอดของ {branch}")
+        return
+    mm = len(sub)
+    st.markdown(f"### 📍 {branch}")
+    k = st.columns(4)
+    k[0].metric("ยอดเฉลี่ย/ตู้-เดือน", f"{sub['Total_Revenue'].sum() / mm:,.0f} ฿")
+    k[1].metric("กำไรเฉลี่ย/ตู้-เดือน", f"{sub['Net_Profit'].sum() / mm:,.0f} ฿")
+    k[2].metric("จำนวนตู้", int(sub["Machine_ID"].nunique()))
+    k[3].metric("เดือนที่มีข้อมูล", int(sub["Month_Label"].nunique()))
+    # NB: use ASCII agg names then rename via a dict — Thai identifiers used as
+    # named-agg kwargs get NFKC-normalised and stop matching plain-string columns.
+    monthly = (sub.groupby("Month_Label")
+               .agg(Revenue=("Total_Revenue", "sum"), Profit=("Net_Profit", "sum"))
+               .reset_index()
+               .rename(columns={"Month_Label": "เดือน", "Revenue": "ยอดขาย",
+                                "Profit": "กำไร"})
+               .sort_values("เดือน"))
+    st.line_chart(monthly.set_index("เดือน")[["ยอดขาย", "กำไร"]], height=220)
+    st.dataframe(
+        monthly, use_container_width=True, hide_index=True,
+        column_config={
+            "ยอดขาย": st.column_config.NumberColumn(format="%.0f ฿"),
+            "กำไร": st.column_config.NumberColumn(format="%.0f ฿"),
+        },
+    )
+
+
+def render_zone_map(df_master: pd.DataFrame, geo_df: pd.DataFrame,
+                    types: Optional[set]) -> None:
+    """Custom-zone view: teardrop pins by zone + boundaries + click-to-detail."""
+    pins = _zone_pins_frame(df_master, geo_df, types)
+    if pins.empty:
+        st.info("ยังไม่มีเขต — กรอกคอลัมน์ Zone ในชีต Geo (เช่น เจ็ดยอด/ช่างเคี่ยน) "
+                "แล้วกด 🔄 Refresh master data")
+        return
+
+    zones = sorted(pins["Zone"].unique())
+    zone_colors = _zone_color_map(zones)
+    chips = "".join(
+        f'<span style="display:inline-block;margin:2px 10px 2px 0;font-size:0.85rem">'
+        f'<span style="display:inline-block;width:12px;height:12px;border-radius:50%;'
+        f'background:rgb({c[0]},{c[1]},{c[2]});margin-right:5px;vertical-align:middle">'
+        f'</span>{z}</span>'
+        for z, c in ((z, zone_colors[z]) for z in zones))
+    st.markdown("**เขต:** " + chips, unsafe_allow_html=True)
+    st.caption("หมุดสีตามเขต · วางเมาส์ดูยอด/กำไรย่อ · คลิกหมุดเพื่อดูรายละเอียดด้านล่าง")
+
+    event = st.pydeck_chart(
+        _zone_map_deck(pins, zone_colors), use_container_width=True,
+        selection_mode="single-object", on_select="rerun", key="zone_map")
+
+    # A clicked pin drives the detail panel; a selectbox is the reliable
+    # fallback (and shows the click). We funnel both through the selectbox's
+    # session state so either input works and they stay in sync.
+    sel = getattr(event, "selection", None)
+    if sel is None and isinstance(event, dict):
+        sel = event.get("selection")
+    objs = ((sel or {}).get("objects") or {}).get("zonepins") or []
+    clicked = objs[0].get("branch") if objs else None
+    if clicked and clicked != st.session_state.get("_zone_last_click"):
+        st.session_state["_zone_last_click"] = clicked
+        st.session_state["zone_detail_pick"] = clicked
+
+    options = ["— เลือกสาขา —"] + sorted(pins["Branch_Name"].tolist())
+    if st.session_state.get("zone_detail_pick") not in options:
+        st.session_state["zone_detail_pick"] = options[0]
+    st.selectbox("ดูรายละเอียดสาขา (คลิกหมุดบนแผนที่ หรือเลือกที่นี่)",
+                 options, key="zone_detail_pick")
+
+    chosen = st.session_state.get("zone_detail_pick", options[0])
+    if chosen and chosen != options[0]:
+        st.divider()
+        _render_branch_detail(df_master, chosen)
+    else:
+        st.caption("👆 คลิกหมุดสาขา หรือเลือกจากช่องด้านบน เพื่อดูรายละเอียดรายเดือน")
+
+
 # Machine-type filter options: label -> set of raw Machine_Type values (None=all).
 MAP_TYPE_OPTIONS = {"ทั้งหมด": None, "💧 น้ำ": {"Water"}, "🧊 น้ำแข็ง": {"Ice"}}
 
@@ -2576,7 +2787,11 @@ def render_map(location_df: pd.DataFrame) -> None:
         st.warning("⚠️ ยังไม่มีพิกัดสำหรับสาขา (จะไม่ขึ้นบนแผนที่): "
                    + " · ".join(missing))
 
-    tab_pins, tab_heat = st.tabs(["📍 หมุดที่ตั้งตู้", "🔥 Heatmap พื้นที่"])
+    tab_zone, tab_pins, tab_heat = st.tabs(
+        ["🗂️ เขต & รายละเอียด", "📍 หมุดที่ตั้งตู้", "🔥 Heatmap พื้นที่"])
+
+    with tab_zone:
+        render_zone_map(df_master, geo_df, sel_types)
 
     with tab_pins:
         if present_df.empty and past_df.empty:
