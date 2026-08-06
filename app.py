@@ -2787,13 +2787,17 @@ def render_map(location_df: pd.DataFrame) -> None:
         st.warning("⚠️ ยังไม่มีพิกัดสำหรับสาขา (จะไม่ขึ้นบนแผนที่): "
                    + " · ".join(missing))
 
-    tab_zone, tab_pins, tab_heat = st.tabs(
-        ["🗂️ เขต & รายละเอียด", "📍 หมุดที่ตั้งตู้", "🔥 Heatmap พื้นที่"])
+    # Conditional view (not st.tabs): st.tabs mounts EVERY panel's deck.gl map
+    # at once — three basemaps loading together made the page hang. Rendering
+    # only the selected view keeps it to one map at a time.
+    view = st.radio(
+        "มุมมอง", ["🗂️ เขต & รายละเอียด", "📍 หมุดที่ตั้งตู้", "🔥 Heatmap พื้นที่"],
+        horizontal=True, key="map_view")
 
-    with tab_zone:
+    if view.startswith("🗂️"):
         render_zone_map(df_master, geo_df, sel_types)
 
-    with tab_pins:
+    elif view.startswith("📍"):
         if present_df.empty and past_df.empty:
             st.info("ยังไม่มีหมุด — ตรวจว่าชื่อสาขาในชีต Geo ตรงกับใน Location/Sales_Log")
         else:
@@ -2804,7 +2808,7 @@ def render_map(location_df: pd.DataFrame) -> None:
             st.pydeck_chart(_pins_deck(present_df, past_df, show),
                             use_container_width=True)
 
-    with tab_heat:
+    else:  # 🔥 Heatmap
         if heat_df.empty:
             st.info("ยังไม่มีข้อมูลยอดขายที่จับคู่พิกัดได้สำหรับทำ heatmap")
         else:
