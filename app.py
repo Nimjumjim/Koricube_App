@@ -2663,9 +2663,13 @@ def _zone_map_deck(pins: pd.DataFrame, zone_colors: dict):
                   get_fill_color="fill", get_line_color="line",
                   line_width_min_pixels=2, stroked=True, filled=True,
                   pickable=False),
+        # size_units MUST be a quoted literal — pydeck turns a bare string into a
+        # "@@=" JS accessor, so "pixels" became @@=pixels and deck.gl fell back to
+        # world units (giant pin that scaled with zoom). Clamp in px to be safe.
         pdk.Layer("IconLayer", data=recs, id="zonepins",
-                  get_position="[lng, lat]", get_icon="icon",
-                  get_size=44, size_units="pixels", pickable=True),
+                  get_position="[lng, lat]", get_icon="icon", get_size=40,
+                  size_units="'pixels'", size_min_pixels=22, size_max_pixels=52,
+                  pickable=True),
     ]
     return pdk.Deck(
         layers=layers, initial_view_state=_map_view_state(pins),
